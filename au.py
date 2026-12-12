@@ -2,9 +2,16 @@
 
 from dataclasses import dataclass
 import struct
+import zlib
 
 UNKNOWN = 0xFFFFFFFF
 MAX_BYTES = 8 << 20
+
+BLOCK_SIZE = 1 << 12          # 4 KiB recovery tiles
+GROUP_SIZE = 16               # tiles per parity group; two parity tiles per group
+REPAIR_MAGIC = b'AUR1'
+REPAIR_HEADER = 64
+REPAIR_TAIL = 128 << 10       # repair size allowance beyond half the body
 
 
 class AudioError(ValueError):
@@ -80,3 +87,231 @@ class Recording:
             remaining -= len(raw)
         if self.source.read(1):
             raise AudioError('AU data after declared length or byte budget')
+
+
+# ---------------------------------------------------------------------------
+# GF(2**8) arithmetic, primitive polynomial x**8 + x**4 + x**3 + x**2 + 1
+# ---------------------------------------------------------------------------
+
+_gf_exp = [0] * 512
+_gf_log = [0] * 256
+_value = 1
+for _i in range(255):
+    _gf_exp[_i] = _value
+    _gf_log[_value] = _i
+    _value <<= 1
+    if _value & 0x100:
+        _value ^= 0x11D
+for _i in range(255, 512):
+    _gf_exp[_i] = _gf_exp[_i - 255]
+
+
+def gf_mul(a, b):
+    if a == 0 or b == 0:
+        return 0
+    return _gf_exp[_gf_log[a] + _gf_log[b]]
+
+
+def gf_inv(a):
+    return _gf_exp[255 - _gf_log[a]]
+
+
+def _mul_table(factor):
+    return bytes(gf_mul(factor, value) for value in range(256))
+
+
+def _xor_blocks(blocks, length):
+    acc = 0
+    for block in blocks:
+        acc ^= int.from_bytes(block.ljust(length, b'\0'), 'big')
+    return acc.to_bytes(length, 'big')
+
+
+def _parity(blocks, length):
+    """Return (P, Q): P is the plain XOR, Q carries distinct GF(2**8) weights."""
+    parity_p = _xor_blocks(blocks, length)
+    acc = 0
+    for index, block in enumerate(blocks):
+        weighted = block.ljust(length, b'\0').translate(_mul_table(_gf_exp[index]))
+        acc ^= int.from_bytes(weighted, 'big')
+    parity_q = acc.to_bytes(length, 'big')
+    return parity_p, parity_q
+
+
+def _repair_header(rate, channels, body_len, block_count, parity_offset):
+    header = struct.pack(
+        '>4s6I',
+        REPAIR_MAGIC, 1, rate, channels, body_len, block_count, parity_offset)
+    if len(header) > REPAIR_HEADER:
+        raise AudioError('repair header overflow')
+    return header.ljust(REPAIR_HEADER, b'\0')
+
+
+def _canonical_header(rate, channels, body_len):
+    return struct.pack('>4s5I', b'.snd', 24, body_len, 3, rate, channels)
+
+
+def _build_repair(rate, channels, body):
+    block_count = (len(body) + BLOCK_SIZE - 1) // BLOCK_SIZE
+    checksums = bytearray()
+    parity = bytearray()
+    for first in range(0, block_count, GROUP_SIZE):
+        group = [body[off:off + BLOCK_SIZE]
+                 for off in range(first * BLOCK_SIZE,
+                                  min((first + GROUP_SIZE) * BLOCK_SIZE, len(body)),
+                                  BLOCK_SIZE)]
+        for block in group:
+            checksums += struct.pack('>I', zlib.crc32(block) & 0xFFFFFFFF)
+        parity_p, parity_q = _parity(group, BLOCK_SIZE)
+        parity += parity_p + parity_q
+    parity_offset = REPAIR_HEADER + block_count * 4
+    return _repair_header(rate, channels, len(body), block_count, parity_offset) + bytes(checksums) + bytes(parity)
+
+
+def publish_protected(source, audio_sink, repair_sink):
+    """Validate *source* once, then emit a canonical AU plus a repair package."""
+    recording = Recording(source)
+    rate = recording.format.rate
+    channels = recording.format.channels
+    body = bytearray()
+    for frame in recording.frames():
+        body += struct.pack('>' + 'h' * channels, *frame)
+        if len(body) > MAX_BYTES:
+            raise AudioError('declared data exceeds budget or lacks frame alignment')
+    audio = _canonical_header(rate, channels, len(body)) + bytes(body)
+    repair = _build_repair(rate, channels, bytes(body))
+    audio_sink.write(audio)
+    repair_sink.write(repair)
+    return None
+
+
+def _read_exact(stream, size):
+    data = bytearray()
+    while len(data) < size:
+        piece = stream.read(size - len(data))
+        if not piece:
+            break
+        data.extend(piece)
+    return bytes(data)
+
+
+def _read_strict(stream, size, message='invalid repair package'):
+    data = _read_exact(stream, size)
+    if len(data) != size:
+        raise AudioError(message)
+    return data
+
+
+def _read_repair_header(repair):
+    raw = _read_strict(repair, REPAIR_HEADER)
+    if len(raw) != REPAIR_HEADER:
+        raise AudioError('invalid repair package')
+    magic, version, rate, channels, body_len, block_count, parity_offset = struct.unpack('>4s6I', raw[:28])
+    if (magic != REPAIR_MAGIC or version != 1
+            or not 1 <= rate <= 384000 or not 1 <= channels <= 8
+            or body_len > MAX_BYTES or body_len % (channels * 2)):
+        raise AudioError('invalid repair package')
+    expected_blocks = (body_len + BLOCK_SIZE - 1) // BLOCK_SIZE
+    expected_offset = REPAIR_HEADER + expected_blocks * 4
+    if block_count != expected_blocks or parity_offset != expected_offset:
+        raise AudioError('invalid repair package')
+    expected_size = expected_offset + ((block_count + GROUP_SIZE - 1) // GROUP_SIZE) * 2 * BLOCK_SIZE
+    if repair.seek(0, 2) != expected_size:
+        raise AudioError('invalid repair package')
+    return rate, channels, body_len, block_count, expected_offset
+
+
+def _read_group_crcs(repair, group, group_size):
+    repair.seek(REPAIR_HEADER + group * GROUP_SIZE * 4)
+    table_raw = _read_strict(repair, group_size * 4)
+    return [struct.unpack('>I', table_raw[i:i + 4])[0]
+            for i in range(0, group_size * 4, 4)]
+
+
+def _read_group_parity(repair, parity_offset, group):
+    repair.seek(parity_offset + group * 2 * BLOCK_SIZE)
+    raw = _read_strict(repair, 2 * BLOCK_SIZE)
+    return raw[:BLOCK_SIZE], raw[BLOCK_SIZE:]
+
+
+def _recover(blocks, damaged, parity_p, parity_q):
+    """Reconstruct the missing tile positions in *blocks* (local indices).
+
+    *blocks* has GROUP_SIZE slots; unused slots of a short final group hold
+    empty bytes and are treated as zero padding, matching publish parity.
+    """
+    missing = list(damaged)
+    if len(missing) == 1:
+        i = missing[0]
+        known = [blocks[k] for k in range(GROUP_SIZE) if k not in damaged]
+        blocks[i] = bytearray(_xor_blocks(known + [parity_p], BLOCK_SIZE))
+        return
+    i, j = missing
+    diff_p = int.from_bytes(parity_p, 'big')
+    diff_q = int.from_bytes(parity_q, 'big')
+    for k in range(GROUP_SIZE):
+        if k in damaged:
+            continue
+        padded = blocks[k].ljust(BLOCK_SIZE, b'\0')
+        diff_p ^= int.from_bytes(padded, 'big')
+        diff_q ^= int.from_bytes(padded.translate(_mul_table(_gf_exp[k])), 'big')
+    # diff_p = X_i xor X_j ; diff_q = a_i*X_i xor a_j*X_j, a_k = alpha**k
+    ai, aj = _gf_exp[i], _gf_exp[j]
+    rhs = diff_q ^ int.from_bytes(
+        diff_p.to_bytes(BLOCK_SIZE, 'big').translate(_mul_table(ai)), 'big')
+    xj = rhs.to_bytes(BLOCK_SIZE, 'big').translate(_mul_table(gf_inv(ai ^ aj)))
+    xi = (diff_p ^ int.from_bytes(xj, 'big')).to_bytes(BLOCK_SIZE, 'big')
+    blocks[i] = bytearray(xi)
+    blocks[j] = bytearray(xj)
+
+
+def read_protected_tile(audio, repair, tile):
+    if not isinstance(tile, int) or isinstance(tile, bool):
+        raise AudioError('tile number out of range')
+    repair.seek(0)
+    rate, channels, body_len, block_count, parity_offset = _read_repair_header(repair)
+    if tile < 0 or tile >= block_count:
+        raise AudioError('tile number out of range')
+    group = tile // GROUP_SIZE
+    group_size = min(GROUP_SIZE, block_count - group * GROUP_SIZE)
+    checksums = _read_group_crcs(repair, group, group_size)
+
+    audio.seek(0)
+    header = _read_exact(audio, 24)
+    if len(header) != 24 or header != _canonical_header(rate, channels, body_len):
+        raise AudioError('AU header does not match repair package')
+
+    first = group * GROUP_SIZE
+    damaged = []
+    blocks = []
+    for local in range(GROUP_SIZE):
+        global_index = first + local
+        if local >= group_size:
+            blocks.append(b'')
+            continue
+        audio.seek(24 + global_index * BLOCK_SIZE)
+        actual_len = min(BLOCK_SIZE, body_len - global_index * BLOCK_SIZE)
+        chunk = _read_exact(audio, actual_len)
+        if len(chunk) < actual_len or zlib.crc32(chunk) != checksums[local]:
+            damaged.append(local)
+        blocks.append(chunk)
+
+    if len(damaged) >= 3:
+        raise AudioError('unrecoverable group')
+    if damaged:
+        parity_p, parity_q = _read_group_parity(repair, parity_offset, group)
+        _recover(blocks, damaged, parity_p, parity_q)
+        for local in damaged:
+            global_index = first + local
+            actual_len = min(BLOCK_SIZE, body_len - global_index * BLOCK_SIZE)
+            block = bytes(blocks[local])[:actual_len]
+            blocks[local] = block
+            if zlib.crc32(block) != checksums[local]:
+                raise AudioError('invalid repair package')
+
+    audio.seek(24 + body_len)
+    if audio.read(1):
+        raise AudioError('AU data after declared length or byte budget')
+
+    requested = bytes(blocks[tile - first])
+    return requested, tuple(first + local for local in damaged)
