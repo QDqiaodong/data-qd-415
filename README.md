@@ -31,7 +31,57 @@ two streams' `read` calls total at most 80 KiB, repeated reads included.
 
 Python 3.11 standard library. The synthetic stereo sample yields `(0,0)` and `(32124,-32124)`. A half stereo frame is rejected.
 
+## Event tape: a rolling multi-process station
+
+`au.EventTape(path)` opens (or creates) a station in an empty directory and
+reopens an existing one. The station is fixed at 48 000 Hz stereo; whole
+seconds are numbered from zero and every span is half-open `[start, end)`.
+`head()` reports how many seconds have been accepted.
+
+`append(expected, source)` validates one complete 1–4 second stereo AU from a
+short-reading blocking stream using `Recording`'s three encodings, annotations,
+known/unknown length, sample and integrity rules, then commits it only if
+`head()` still equals `expected`. A successful call returns the new head. A
+stale expectation raises `AudioError('stale')`; bad format, specification or
+duration raises `AudioError('invalid')` *before* staleness is considered; a
+capacity overflow raises `AudioError('full')` after those checks. A failed
+append never leaves a prefix.
+
+`mark(name, start, end, channels)` records an event. `start` must lie in the
+live four-second window and already have audio; `end` may be in the future; the
+span is 1–8 seconds. `channels` is one of `(0,)`, `(1,)`, `(0,1)`, `(1,0)`. Names
+are 1–16 lowercase letters; at most 16 events exist at once. Duplicate or
+malformed arguments raise `AudioError('invalid')`. `drop(name)` removes a
+pending or complete event and frees its storage immediately; both operations
+return `None`.
+
+The station keeps the latest four seconds of both channels plus every arrived
+mono channel an event needs, sharing overlapping seconds and never reserving
+future time. If a batch would push this live set past 32 mono-seconds it raises
+`AudioError('full')` without advancing or discarding anything.
+
+`export(name, sink)` refuses an incomplete event with `AudioError('pending')`
+and an unknown one with `AudioError('missing')`, writing nothing. It delivers a
+canonical AU — 24-byte header, explicit length, big-endian signed 16-bit PCM,
+no annotation — with channels in the registered order. It returns `None` once
+the whole body is accepted. `sink.write` may consume a prefix and report it;
+zero progress or an invalid length raises `OSError`, and underlying I/O errors
+propagate unchanged. A snapshot is frozen before the first byte is written, so
+cancelling, recreating the same name and rolling the window cannot alter an
+export already in flight, and export never deletes the event.
+
+Multiple processes may open the same directory; each mutation is committed
+atomically under an advisory lock and remains visible and durable after a
+SIGKILL. A stalled reader or writer does not block others beyond a normal
+mutation. At most one export and two writers cooperate, and the station never
+exceeds one day of seconds. Appending or exporting leaves a tracemalloc heap
+peak of at most 512 KiB over its starting point, and the directory's regular
+files stay at or below 6 MiB after every mutation, including while an export is
+paused.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
+python3 -B acceptance_tape.py
 ```
+

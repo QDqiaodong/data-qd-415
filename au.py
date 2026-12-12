@@ -1,7 +1,12 @@
 """Bounded streaming Sun AU decoder for signed PCM and G.711 μ-law."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import fcntl
+import json
+import os
 import struct
+import tempfile
 import zlib
 
 UNKNOWN = 0xFFFFFFFF
@@ -315,3 +320,401 @@ def read_protected_tile(audio, repair, tile):
 
     requested = bytes(blocks[tile - first])
     return requested, tuple(first + local for local in damaged)
+
+
+# ---------------------------------------------------------------------------
+# Event tape: a rolling multi-process stereo station
+# ---------------------------------------------------------------------------
+
+_STATE = 'state.json'
+_LOCK = 'lock'
+_CHUNK = 'chunk-%d-%d.pcm'
+_TMP = '.tmp-'
+TAPE_RATE = 48000
+TAPE_WINDOW = 4
+TAPE_QUOTA = 32
+TAPE_MAX_SECONDS = 86400
+_SAMPLES = TAPE_RATE * 2          # bytes of one mono second of PCM16
+_EVENT_CHANNELS = {(0,), (1,), (0, 1), (1, 0)}
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _valid_name(name):
+    return (isinstance(name, str) and 1 <= len(name) <= 16
+            and all('a' <= c <= 'z' for c in name))
+
+
+def _required(head, events):
+    """The set of (second, channel) pairs that must be retained."""
+    needed = set()
+    for second in range(max(0, head - TAPE_WINDOW), head):
+        needed.add((second, 0))
+        needed.add((second, 1))
+    for event in events.values():
+        for second in range(event['start'], min(event['end'], head)):
+            for channel in event['channels']:
+                needed.add((second, channel))
+    return needed
+
+
+class EventTape:
+    """A rolling four-second stereo station that survives processes."""
+
+    def __init__(self, path):
+        self.path = os.fspath(path)
+        try:
+            os.makedirs(self.path, exist_ok=True)
+        except OSError:
+            raise AudioError('invalid')
+        if not os.path.isdir(self.path):
+            raise AudioError('invalid')
+        self._lockfd = os.open(os.path.join(self.path, _LOCK),
+                               os.O_RDWR | os.O_CREAT, 0o644)
+        self._closed = False
+        try:
+            with self._locked():
+                if os.path.exists(self._join(_STATE)):
+                    self._load()
+                    self._collect()
+                else:
+                    for entry in os.listdir(self.path):
+                        if entry != _LOCK:
+                            raise AudioError('invalid')
+                    self._store({'version': 1, 'head': 0, 'events': {}})
+        except Exception:
+            self.close()
+            raise
+
+    # -- plumbing ---------------------------------------------------------
+
+    def _join(self, name):
+        return os.path.join(self.path, name)
+
+    @contextmanager
+    def _locked(self):
+        fcntl.flock(self._lockfd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(self._lockfd, fcntl.LOCK_UN)
+
+    def _load(self):
+        try:
+            with open(self._join(_STATE), 'rb') as handle:
+                state = json.loads(handle.read().decode('utf-8'))
+        except (OSError, ValueError):
+            raise AudioError('invalid')
+        if (not isinstance(state, dict) or state.get('version') != 1
+                or not _is_int(state.get('head')) or state['head'] < 0
+                or not isinstance(state.get('events'), dict)):
+            raise AudioError('invalid')
+        events = {}
+        for name, event in state['events'].items():
+            if (not _valid_name(name) or not isinstance(event, dict)
+                    or not _is_int(event.get('start')) or not _is_int(event.get('end'))
+                    or not isinstance(event.get('channels'), list)):
+                raise AudioError('invalid')
+            channels = tuple(event['channels'])
+            if (channels not in _EVENT_CHANNELS
+                    or event['start'] < 0 or event['end'] < event['start']
+                    or not 1 <= event['end'] - event['start'] <= 8):
+                raise AudioError('invalid')
+            events[name] = {'start': event['start'], 'end': event['end'],
+                            'channels': channels}
+        return {'version': 1, 'head': state['head'], 'events': events}
+
+    def _store(self, state):
+        payload = json.dumps({
+            'version': 1, 'head': state['head'],
+            'events': {name: {'start': e['start'], 'end': e['end'],
+                              'channels': list(e['channels'])}
+                       for name, e in state['events'].items()},
+        }, separators=(',', ':')).encode('utf-8')
+        temp = self._join(_TMP + 'state-%d-%d' % (os.getpid(), id(payload)))
+        try:
+            with open(temp, 'wb') as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, self._join(_STATE))
+        finally:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+
+    def _collect(self, state=None):
+        """Drop chunks that no window or event still needs."""
+        if state is None:
+            state = self._load()
+        needed = _required(state['head'], state['events'])
+        for entry in os.listdir(self.path):
+            if entry.startswith(_TMP):
+                try:
+                    os.unlink(self._join(entry))
+                except OSError:
+                    pass
+                continue
+            if not entry.startswith('chunk-') or not entry.endswith('.pcm'):
+                continue
+            try:
+                middle = entry[len('chunk-'):-len('.pcm')]
+                second_text, channel_text = middle.split('-')
+                key = (int(second_text), int(channel_text))
+            except (ValueError, TypeError):
+                continue
+            if key not in needed:
+                try:
+                    os.unlink(self._join(entry))
+                except OSError:
+                    pass
+
+    def close(self):
+        if getattr(self, '_closed', True):
+            return
+        self._closed = True
+        try:
+            os.close(self._lockfd)
+        except OSError:
+            pass
+
+    def __del__(self):
+        self.close()
+
+    # -- public operations -------------------------------------------------
+
+    def head(self):
+        with self._locked():
+            return self._load()['head']
+
+    def append(self, expected, source):
+        if not _is_int(expected) or expected < 0:
+            raise AudioError('invalid')
+        seconds, left, right = self._decode(source)
+        try:
+            with self._locked():
+                state = self._load()
+                if state['head'] != expected:
+                    raise AudioError('stale')
+                new_head = state['head'] + seconds
+                if new_head > TAPE_MAX_SECONDS:
+                    raise AudioError('full')
+                needed = _required(new_head, state['events'])
+                if len(needed) > TAPE_QUOTA:
+                    raise AudioError('full')
+                written = []
+                try:
+                    self._commit(state['head'], seconds, left, right,
+                                 needed, written)
+                    state['head'] = new_head
+                    self._store(state)
+                except BaseException:
+                    for second, channel in written:
+                        try:
+                            os.unlink(self._join(_CHUNK % (second, channel)))
+                        except OSError:
+                            pass
+                    raise
+                self._collect(state)
+                return new_head
+        finally:
+            left.close()
+            right.close()
+
+    def _decode(self, source):
+        """Validate one complete AU and spool its channels as PCM16.
+
+        I/O failures propagate unchanged; every well-formedness problem is
+        reported as AudioError('invalid').
+        """
+        left = tempfile.TemporaryFile()
+        right = tempfile.TemporaryFile()
+        try:
+            try:
+                recording = Recording(source)
+                if (recording.format.rate != TAPE_RATE
+                        or recording.format.channels != 2):
+                    raise AudioError('invalid')
+                limit = TAPE_WINDOW * TAPE_RATE
+                pending_left = []
+                pending_right = []
+
+                def flush():
+                    if pending_left:
+                        left.write(struct.pack('>%dh' % len(pending_left), *pending_left))
+                        right.write(struct.pack('>%dh' % len(pending_right), *pending_right))
+                        pending_left.clear()
+                        pending_right.clear()
+
+                count = 0
+                for frame in recording.frames():
+                    pending_left.append(frame[0])
+                    pending_right.append(frame[1])
+                    count += 1
+                    if count > limit:
+                        raise AudioError('invalid')
+                    if len(pending_left) >= 512:
+                        flush()
+                flush()
+                if count == 0 or count % TAPE_RATE:
+                    raise AudioError('invalid')
+                seconds = count // TAPE_RATE
+                if not 1 <= seconds <= TAPE_WINDOW:
+                    raise AudioError('invalid')
+                left.flush()
+                right.flush()
+                left.seek(0)
+                right.seek(0)
+                return seconds, left, right
+            except OSError:
+                raise
+            except AudioError:
+                raise AudioError('invalid') from None
+            except Exception:
+                raise AudioError('invalid') from None
+        except BaseException:
+            left.close()
+            right.close()
+            raise
+
+    def _commit(self, first, seconds, left, right, needed, written):
+        for index in range(seconds):
+            second = first + index
+            for channel, spool in ((0, left), (1, right)):
+                data = spool.read(_SAMPLES)
+                if len(data) != _SAMPLES:
+                    raise AudioError('invalid')
+                if (second, channel) not in needed:
+                    continue
+                self._write_chunk(second, channel, data)
+                written.append((second, channel))
+
+    def _write_chunk(self, second, channel, data):
+        final = self._join(_CHUNK % (second, channel))
+        temp = self._join(_TMP + 'chunk-%d-%d-%d' % (os.getpid(), second, channel))
+        try:
+            with open(temp, 'wb') as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, final)
+        finally:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+
+    def mark(self, name, start, end, channels):
+        if not _valid_name(name):
+            raise AudioError('invalid')
+        if not _is_int(start) or not _is_int(end) or start < 0 or end < start:
+            raise AudioError('invalid')
+        if not 1 <= end - start <= 8:
+            raise AudioError('invalid')
+        if not isinstance(channels, (tuple, list)):
+            raise AudioError('invalid')
+        try:
+            normalized = tuple(channels)
+        except TypeError:
+            raise AudioError('invalid')
+        if (len(normalized) not in (1, 2)
+                or any(not _is_int(channel) for channel in normalized)
+                or normalized not in _EVENT_CHANNELS):
+            raise AudioError('invalid')
+        with self._locked():
+            state = self._load()
+            if name in state['events'] or len(state['events']) >= 16:
+                raise AudioError('invalid')
+            if start >= state['head'] or start < state['head'] - TAPE_WINDOW:
+                raise AudioError('invalid')
+            state['events'][name] = {'start': start, 'end': end,
+                                     'channels': normalized}
+            self._store(state)
+        return None
+
+    def drop(self, name):
+        with self._locked():
+            state = self._load()
+            if name not in state['events']:
+                raise AudioError('missing')
+            del state['events'][name]
+            self._store(state)
+            self._collect(state)
+        return None
+
+    def export(self, name, sink):
+        body_len, spool, channels = self._snapshot(name)
+        try:
+            header = struct.pack('>4s5I', b'.snd', 24, body_len, 3,
+                                 TAPE_RATE, channels)
+            _deliver(sink, header)
+            while True:
+                piece = spool.read(1 << 16)
+                if not piece:
+                    break
+                _deliver(sink, piece)
+            return None
+        finally:
+            spool.close()
+
+    def _snapshot(self, name):
+        """Freeze one complete event body into an unlinked spool file."""
+        spool = tempfile.TemporaryFile()
+        try:
+            with self._locked():
+                state = self._load()
+                event = state['events'].get(name)
+                if event is None:
+                    raise AudioError('missing')
+                if event['end'] > state['head']:
+                    raise AudioError('pending')
+                start, end = event['start'], event['end']
+                channels = event['channels']
+                block = 512
+                for second in range(start, end):
+                    handles = {}
+                    try:
+                        for channel in channels:
+                            handles[channel] = open(
+                                self._join(_CHUNK % (second, channel)), 'rb')
+                        remaining = TAPE_RATE
+                        while remaining:
+                            step = min(block, remaining)
+                            parts = {}
+                            for channel in channels:
+                                raw = handles[channel].read(step * 2)
+                                if len(raw) != step * 2:
+                                    raise AudioError('missing')
+                                parts[channel] = raw
+                            out = bytearray(step * 2 * len(channels))
+                            offset = 0
+                            for index in range(step):
+                                base = index * 2
+                                for channel in channels:
+                                    out[offset:offset + 2] = parts[channel][base:base + 2]
+                                    offset += 2
+                            spool.write(out)
+                            remaining -= step
+                    finally:
+                        for handle in handles.values():
+                            handle.close()
+                body_len = (end - start) * TAPE_RATE * len(channels) * 2
+            spool.seek(0)
+            return body_len, spool, len(channels)
+        except BaseException:
+            spool.close()
+            raise
+
+
+def _deliver(sink, data):
+    """Hand *data* to a blocking sink that reports consumed prefixes."""
+    while data:
+        taken = sink.write(data)
+        if not _is_int(taken) or taken < 0 or taken > len(data):
+            raise OSError('sink reported an invalid write length')
+        if taken == 0:
+            raise OSError('sink made no progress')
+        data = data[taken:]
